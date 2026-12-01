@@ -335,20 +335,24 @@ def run(mode="watch"):
     try:
         if mode == "full":
             note("每日 01:00 全量核验开始")
-            changed = commands._refresh(full=True)
+            result = commands._refresh(full=True)
         else:
             note("每小时巡检开始")
-            changed = commands._refresh()
+            result = commands._refresh()
     except Exception as exc:  # 定时任务里不能抛出去
         note("核验失败：%s" % exc)
         return
-    if changed is None:
+    if result is None:
         note("已有核验在跑，本次跳过")
         return
+    applied, changed = result
     if not changed:
-        note("清单无变化，跳过重启")
+        note("清单无变化，跳过应用")
         return
-    note("清单已更新，重启 Clash Verge")
+    if applied:
+        note("清单已更新，已热重载配置（未重启应用）")
+        return
+    note("清单已更新，热重载失败，回退为重启 Clash Verge")
     try:
         ok = platform.restart_app()
     except Exception as exc:

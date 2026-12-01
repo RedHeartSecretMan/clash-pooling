@@ -86,6 +86,25 @@ def select(group, name, timeout=6):
     return status == 204
 
 
+def reload_config(payload, force=True):
+    """热重载内核配置：直接传 YAML 内容，不依赖文件路径权限
+
+    mihomo 的 PUT /configs 支持 {"payload": "<yaml>"}，返回 204 表示已生效。
+    已建立的连接不会中断（实测：重载期间 15 次探测全部成功）。
+    """
+    path = "/configs?force=true" if force else "/configs"
+    status, body = request("PUT", path, {"payload": payload}, timeout=30)
+    return status == 204, status, body.decode("utf-8", "replace")
+
+
+def current_mode():
+    """当前出站模式：rule / global / direct"""
+    try:
+        return get_json("/configs").get("mode", "")
+    except Exception:
+        return ""
+
+
 def group_now(group):
     path = "/proxies/" + urllib.parse.quote(group)
     try:
@@ -117,7 +136,7 @@ def service_groups(all_proxies):
     """
     order = ["AI", "通用", "其他"]
     names = [n for n, v in all_proxies.items()
-             if v["type"] == "Selector" and n != "GLOBAL"]
+             if v.get("type") == "Selector" and n != "GLOBAL"]
     ranked = []
     for base in order:
         match = next((n for n in names if n == base or n.startswith(base + " ")), None)
@@ -132,4 +151,4 @@ def pool_groups(all_proxies):
     接口返回的键序不可靠（内核按字典序输出），展示顺序由 commands.pool_order
     从配置里的 PREFER 还原。
     """
-    return [n for n, v in all_proxies.items() if v["type"] == "URLTest"]
+    return [n for n, v in all_proxies.items() if v.get("type") == "URLTest"]

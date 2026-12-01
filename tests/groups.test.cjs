@@ -455,9 +455,38 @@ check("四级冲突加序号，三个服务组同时避让", () => {
   assert(new Set(names).size === names.length, "生成的组名有重复");
 });
 
-// 11. 组顺序
-check("组顺序为 AI、通用、其他、地区池", () => {
-  assert(order[0] === "AI" && order[1] === "通用" && order[2] === "其他", "组顺序不对：" + JSON.stringify(order.slice(0, 3)));
+// 11. 组顺序：GLOBAL 必须在最前（覆盖内核隐式组），其后是服务组与地区池
+check("GLOBAL 在最前，其后为 AI、通用、其他、地区池", () => {
+  assert(order[0] === "GLOBAL", "第一个应是 GLOBAL：" + JSON.stringify(order.slice(0, 3)));
+  assert(order[1] === "AI" && order[2] === "通用" && order[3] === "其他",
+         "组顺序不对：" + JSON.stringify(order.slice(0, 4)));
+});
+
+// 11a. 订阅里有名为 GLOBAL 的节点时，放弃覆盖、退回隐式 GLOBAL
+check("GLOBAL 重名时降级而不是产生重复组名", () => {
+  const proxies = PROXIES.concat([{ name: "GLOBAL" }]);
+  const manifest = Object.assign({}, VERIFIED_FIXTURE);
+  manifest["GLOBAL"] = ["HK", 100];
+  const { groups, order } = buildGroups(manifest, proxies);
+  assert(!order.includes("GLOBAL"), "重名时不应再显式定义 GLOBAL");
+  assert(order[0] === "AI", "此时第一个组应是 AI");
+});
+
+// 11b. GLOBAL 只收服务组，不暴露机场原始节点
+check("GLOBAL 只包含服务组与内置出站", () => {
+  const built = buildGroups();
+  const g = built.groups["GLOBAL"];
+  assert(g, "缺少 GLOBAL 组");
+  const allowed = new Set(["AI", "通用", "其他", "DIRECT", "REJECT"]);
+  const extra = (g.proxies || []).filter((n) => !allowed.has(n));
+  assert(extra.length === 0, "GLOBAL 里混入了额外成员：" + JSON.stringify(extra.slice(0, 5)));
+});
+
+// 11c. select 组的默认选中项是第一个成员，所以「通用」必须排第一
+check("GLOBAL 第一个成员是通用（默认落点）", () => {
+  const built = buildGroups();
+  const g = built.groups["GLOBAL"];
+  assert(g.proxies[0] === "通用", "GLOBAL 首个成员应为通用，实际：" + g.proxies[0]);
 });
 
 for (const [ok, name, msg] of results) {

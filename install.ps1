@@ -8,8 +8,11 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest = Join-Path $env:LOCALAPPDATA 'clash-pooling'
 
 Write-Host '== 1. 测试（校验仓库里的 Script.js） =='
+Push-Location $root
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tests\run.ps1')
-if ($LASTEXITCODE -ne 0) { Write-Host '测试未通过，中止安装' -ForegroundColor Red; exit 1 }
+$testExit = $LASTEXITCODE
+Pop-Location
+if ($testExit -ne 0) { Write-Host '测试未通过，中止安装' -ForegroundColor Red; exit 1 }
 
 Write-Host ''
 Write-Host '== 2. 安装 =='
@@ -45,7 +48,7 @@ Write-Host ''
 Write-Host '== 5. 部署后校验 =='
 $node = Get-Command node -ErrorAction SilentlyContinue
 if ($node) {
-    & node tests\groups.test.cjs --deployed
+    & node (Join-Path $root 'tests\groups.test.cjs') --deployed
     if ($LASTEXITCODE -ne 0) {
         Write-Host '部署后校验失败：线上 Script.js 未通过规格测试，请检查或回滚' -ForegroundColor Red
         exit 1

@@ -17,7 +17,7 @@ clashctl（外部，能联网）         Script.js（Clash 内，不能联网）
 |---|---|---|
 | 查看 | `status` `regions` `nodes` `test` | 只读 |
 | 操作 | `use` `sync` | 改分组选中 / 改配置 |
-| 核验 | `exit-check` `auto` | 改清单、可能重启 Verge |
+| 核验 | `exit-check` `auto` | 改清单、热重载配置 |
 | 维护 | `audit` `doctor` `backup` | 只读或写备份 |
 
 与内核的交互不依赖界面：macOS / Linux 优先用 unix socket（文件存在才用，否则退回 TCP），
@@ -38,7 +38,8 @@ Windows 走 `external-controller` 的 TCP 地址；地址与密钥都从生成�
 5. 合并结果：旧清单里仍存在且本次没测的保留；测过的覆盖；测失败的删除
 6. 写回 Script.js 的 VERIFIED 块
 7. 更新 marker（只有全量才推进订阅版本戳）
-8. 若清单有变化：定时任务会自动重启 Clash Verge；手动执行时只提示，需自己重启
+8. 若清单有变化：把新清单合成进生成配置并热重载内核（`PUT /configs` 传 YAML 内容），
+   连接不中断；热重载失败才回退为重启 Clash Verge，手动执行时只提示
 ```
 
 ### 单节点测量的四道保险
@@ -83,7 +84,8 @@ Windows 走 `external-controller` 的 TCP 地址；地址与密钥都从生成�
 | `refresh-watch` | 每小时，跳过 01:00 | 订阅没变 | 增量补测死节点 |
 
 锁文件 `~/.clash-pooling/refresh.lock` 保证同一时刻只有一个核验在跑（陈旧锁超过 3 小时自动清理）；
-核验结束后若清单没变化则不重启 Verge。
+核验结束后若清单没变化则不做任何应用动作；有变化时优先热重载（实测 0.05 秒、零中断，见 measurements 第 8 节），
+失败才回退重启 Verge。
 
 ## 6. 失败处理
 
@@ -92,7 +94,8 @@ Windows 走 `external-controller` 的 TCP 地址；地址与密钥都从生成�
 | 端口被占 | 直接报错退出，不写清单（避免写出全是「失败」的结果） |
 | 超过总时长上限 | 停止并标记不完整，**不推进订阅版本戳** |
 | 节点探测失败 | 从清单移除，节点落「其他」或不出现 |
-| 清单未变化 | 跳过重启 |
+| 清单未变化 | 不做应用动作 |
+| 热重载失败 | 回退为重启 Clash Verge |
 
 ## 7. 代码结构
 
@@ -108,7 +111,7 @@ lib/clashctl/
   platform.py                平台差异：路径、端点、内核、重启、调度
   scheduler.py               定时核验：launchd / 任务计划程序 / systemd 用户定时器
   manifest.py                清单解析、增量决策、块替换（纯函数）
-tests/                       四个入口：分组逻辑、清单纯函数、Linux 平台回归、敏感内容扫描
+tests/                       七个文件：分组、路径、清单、Linux 平台、无感刷新、池顺序、敏感内容
 ```
 
 全部逻辑用 Python 标准库实现，macOS、Windows 与 Linux 共用同一份代码。

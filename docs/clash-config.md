@@ -54,11 +54,30 @@ function main(config, profileName) { ... }
 本机私有规则（例如公司内网）写在 `clash/local/rules.local.js`，`sync` 时注入到
 `LOCAL-RULES-EXTRA` 区块，运行时排在最前，因此优先级高于上面五节。
 
-### 2.2 实测清单
+### 2.2 GLOBAL 组
+
+内核的 `GLOBAL` 是隐式组，成员是订阅里的全部节点加全部组。全局模式下它决定出站，
+混进机场原始节点（含落地页、探测失败的节点）会让下拉框变得不可读。
+
+`Script.js` 因此显式定义 `GLOBAL`，成员固定为 `AI`、`通用`、`其他`、`DIRECT`、`REJECT`：
+
+```js
+var globalGroups = used["GLOBAL"] ? [] : [{
+  name: "GLOBAL", type: "select",
+  proxies: [SERVICE["通用"], SERVICE["AI"], SERVICE["其他"]].concat(["DIRECT", "REJECT"])
+}];
+```
+
+`通用` 放第一位是有意的：`select` 组的默认选中项是第一个成员，这样切到全局模式时
+直接落在服务组上，链路是「通用 → 地区池 → 节点」。
+
+这样全局模式与规则模式共用同一套三级结构。
+
+### 2.3 实测清单
 
 键是节点名，值是 `[出口地区代码, 实测延迟 ms]`。只由 `clashctl` 写入；`clashctl sync` 覆盖代码时会保留目标文件里已有的这份清单。
 
-### 2.3 生成逻辑 main()
+### 2.4 生成逻辑 main()
 
 ```
 1. 建地区池
@@ -75,17 +94,21 @@ function main(config, profileName) { ... }
      通用 = 全部地区池 + 其他 + DIRECT + REJECT
      两组共用同一份延迟排序，唯一区别是 AI 不含香港（合规硬约束）
 
-4. 建「其他」组
+4. 建 GLOBAL 组
+       GLOBAL = AI + 通用 + 其他 + DIRECT + REJECT
+       显式覆盖内核的隐式 GLOBAL，避免全局模式下混入机场原始节点
+
+5. 建「其他」组
      订阅里有、未被任何池收录、且清单里有记录、且不是落地页的节点
      按实测出口地区分桶（桶顺序沿用建池的 regionCompare，不设阈值与数量上限），
      桶内按实测延迟升序；不再按节点名前缀猜地区
 
-5. 重映射机场规则目标
+6. 重映射机场规则目标
      RENAME 表把机场组名映射到本方案的组
      不认识的按语义兜底：拦截类 → REJECT，直连类 → DIRECT，
      含地区线索 → 对应地区池（没建池则回通用），其余 → 通用
 
-6. 注入规则
+7. 注入规则
      config.rules = 本机私有规则（LOCAL_RULES_EXTRA）
                   + 内置本地规则（LOCAL_RULES）
                   + 机场规则

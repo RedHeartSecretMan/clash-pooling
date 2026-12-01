@@ -19,6 +19,18 @@ TEST_URLS = {
 
 # ------------------------------------------------------------------ 查看
 
+def _read(path, encoding="utf-8"):
+    """读取文本文件；统一用 with，避免句柄泄漏"""
+    with open(path, encoding=encoding) as handle:
+        return handle.read()
+
+
+def _write(path, text, encoding="utf-8"):
+    """写入文本文件；统一用 with"""
+    with open(path, "w", encoding=encoding) as handle:
+        handle.write(text)
+
+
 def _pad(text, width):
     """按显示宽度补空格：中文占两列，ljust 按字符数会错位"""
     used = sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
@@ -184,7 +196,7 @@ def _refresh(full=False, recheck=None):
 
 def _refresh_locked(full=False, recheck=None):
     names = [n for n in api.node_names(api.proxies()) if not manifest.is_junk(n)]
-    text = open(platform.script_path(), encoding="utf-8").read()
+    text = _read(platform.script_path())
     old = manifest.parse_manifest(text)
     if not full and not recheck and _subscription_changed():
         print("  订阅比上次核验新，旧标签可能已失效 → 本次全量重测")
@@ -197,7 +209,7 @@ def _refresh_locked(full=False, recheck=None):
         todo = manifest.compute_todo(names, old, full=full)
     if not todo:
         print("  清单已覆盖全部 %d 个节点，无需重测（强制全量加 --full）" % len(names))
-        return False
+        return True, False
     print("  待测 %d 个（清单已有 %d 个，跳过 %d 个）\n" % (len(todo), len(old), len(names) - len(todo)))
     results, truncated = measure(todo, fast=True)
     ok = sum(1 for value in results.values() if value[0])
@@ -210,11 +222,14 @@ def _refresh_locked(full=False, recheck=None):
         print("  注意：本次未跑完，订阅版本戳不推进（下次仍会补测）")
     written, changed = _write_manifest(merged, text)
     if not written:
-        return False
+        return False, False
     _write_marker(len(merged), len(names), full)
-    if changed:
-        print("  清单已变化，下一步：退出并重新打开 Clash Verge 使配置生效")
-    return changed
+    if not changed:
+        return True, False
+
+    ok, message = apply_live(merged)
+    print("  " + message)
+    return ok, changed
 
 
 def _write_manifest(items, current):
@@ -223,9 +238,355 @@ def _write_manifest(items, current):
     if out is None:
         print("  警告：脚本里没找到 VERIFIED-EXITS 标记块，未写入")
         return False, False
-    open(platform.script_path(), "w", encoding="utf-8").write(out)
+    _write(platform.script_path(), out)
     print("  已写入 %d 个节点的实测结果 → %s" % (len(items), platform.script_path()))
     return True, out != current
+
+
+def _script_const(name, fallback):
+    """从 Script.js 读一个数值常量"""
+    text = _script_source()
+    if not text:
+        return fallback
+    match = re.search(r"var %s = (\d+)" % name, text)
+    return int(match.group(1)) if match else fallback
+
+
+def _script_list(name):
+    """从 Script.js 读一个字符串数组常量"""
+    text = _script_source()
+    if not text:
+        return []
+    match = re.search(r"var %s = \[(.*?)\]" % name, text, re.S)
+    return re.findall(r'"([^"]+)"', match.group(1)) if match else []
+
+
+def _needs_restructure(items):
+    """清单要求的组结构是否超出了「只重排池成员」能表达的范围
+
+    返回提示语（需要重启），结构一致时返回空串。
+    """
+    try:
+        with open(platform.generated_config(), encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+    pools = []
+    block = text.splitlines()
+    for idx, line in enumerate(block):
+        if (line.startswith("- name: ") and idx + 2 < len(block)
+                and block[idx + 1] == "  type: url-test"
+                and block[idx + 2] == "  proxies:"):
+            members = []
+            for nxt in block[idx + 3:]:
+                if not nxt.startswith("  - "):
+                    break
+                members.append(_unquote_yaml(nxt[4:]))
+            pools.append((line[len("- name: "):].strip(), members))
+    if not pools:
+        return ""
+
+    by_region = {}
+    for name, (cc, ms) in items.items():
+        if cc:
+            by_region.setdefault(cc, []).append(name)
+    # 与 Script.js 一致：候选地区按「PREFER 优先 + 其余按节点数降序」排序，
+    # 最多建 MAX_POOLS 个池；已建满时不会再有新池，也就谈不上结构变化。
+    max_pools = _script_const("MAX_POOLS", 8)
+    prefer = _script_list("PREFER")
+    min_pool = _script_const("MIN_POOL", 3)
+    candidates = [cc for cc, names in by_region.items() if len(names) >= min_pool]
+    candidates.sort(key=lambda cc: (prefer.index(cc) if cc in prefer else len(prefer),
+                                    -len(by_region[cc])))
+    wanted = set(candidates[:max_pools])
+    have = set()
+    for name, members in pools:
+        cc = _pool_region(members, items, name)
+        if cc:
+            have.add(cc)
+
+    # 已建好的池如果能覆盖「清单要求的建池集合 + 当前已有池」，结构就没变
+    extra = have - wanted
+    missing = wanted - have
+    if missing:
+        return ("新地区需要建池（%s），热重载只能改成员不能新增组，需要重启 Clash Verge"
+                % "、".join(sorted(missing)))
+    if extra:
+        return ("有池已不再需要（%s），组结构变化需要重启 Clash Verge"
+                % "、".join(sorted(extra)))
+    return ""
+
+
+def _other_group_gap(items):
+    """「其他」组是否与清单不一致；一致返回空串
+
+    热重载只能改池成员，「其他」组的变化必须靠重新生成配置才能体现。
+    """
+    try:
+        proxies = api.proxies()
+    except Exception:
+        return ""
+    snap = next((v for k, v in proxies.items()
+                 if k == "其他" or k.startswith("其他 ")), None)
+    if not snap:
+        return ""
+    members = [n for n in snap.get("all", []) if n not in ("DIRECT", "REJECT")]
+    # 清单里有、但当前不在「其他」也不算问题：它们可能已经被收进池
+    stale = [n for n in members if n not in items]
+    if stale:
+        return ("「其他」组里有 %d 个节点已不在清单中（如 %s），"
+                "热重载改不到这个组，需要重启 Clash Verge" % (len(stale), stale[0]))
+    return ""
+
+
+def _live_mismatch(items, patched):
+    """比较「补丁后的配置」与「内核实际成员」，返回不一致的组名列表
+
+    补丁只针对文件；若上一次热重载中途失败，运行态可能与文件不同。
+    这里以内核为准确认是否真的需要重载。
+    """
+    try:
+        proxies = api.proxies()
+    except Exception:
+        return []          # 读不到就按需要重载处理，交回给调用方
+    mismatched = []
+    for name, value in proxies.items():
+        if value.get("type") != "URLTest":
+            continue
+        pattern = (r"- name: %s\r?\n  type: url-test\r?\n  proxies:\r?\n"
+                   r"((?:  - [^\r\n]+\r?\n)+)") % re.escape(name)
+        want = re.search(pattern, patched)
+        if not want:
+            continue
+        expected = [_unquote_yaml(l.rstrip("\r")[4:]) for l in want.group(1).splitlines()]
+        live = value.get("all", [])
+        if live[:len(expected)] != expected or len(live) != len(expected):
+            mismatched.append(name)
+    return mismatched
+
+
+def apply_live(items, capacity=None):
+    """把新清单应用到运行中的内核，不重启应用
+
+    返回 (是否成功, 提示语)。失败时调用方仍可退回重启应用。
+    """
+    # 补丁只重排池成员，不会新增池、也不会更新「其他」与服务组成员。
+    # 如果清单要求的结构与生成配置不一致，热重载无法表达，必须走重启。
+    structural = _needs_restructure(items)
+    if structural:
+        return False, structural
+
+    # 「其他」组的成员随清单变化（新增/失效节点都进这里），补丁改不到它。
+    # 不检测就会「报成功但更新没生效」，所以这里比对后如实返回失败。
+    other_gap = _other_group_gap(items)
+    if other_gap:
+        return False, other_gap
+
+    if capacity is None:
+        capacity = _script_const("POOL_CAP", 10)
+    changed, patched = patch_running_config(items, capacity)
+    if not patched:
+        return False, "无法从生成配置读取当前结构，需要重启 Clash Verge 应用新清单"
+    if not changed and not _live_mismatch(items, patched):
+        return True, "运行中的配置已是最新，无需重载"
+    started = time.time()
+    if not patched.strip():
+        return False, "补丁结果为空，拒绝写入，需要重启 Clash Verge"
+
+    # 模式是运行态设置，不写在文件里（界面切换也只改内存）。
+    # 整份 PUT 会让缺省项回落到文件值，把用户当前选的模式冲掉，
+    # 所以显式带上当前模式，让热重载只更新池成员、不动模式。
+    live_mode = api.current_mode()
+    if not live_mode:
+        # 读不到当前模式就没法保证不覆盖它，宁可回退重启也不要静默改掉用户的模式
+        return False, "读不到当前出站模式，无法安全热重载，需要重启 Clash Verge"
+    if re.search(r"(?m)^mode:\s*\S+", patched):
+        patched = re.sub(r"(?m)^mode:\s*\S+", "mode: " + live_mode, patched, count=1)
+    else:
+        patched = "mode: " + live_mode + "\n" + patched
+    ok, status, body = api.reload_config(patched)
+    if ok:
+        return True, "已热重载配置，%.2fs 生效，连接未中断" % (time.time() - started)
+    return False, "热重载失败（HTTP %d：%s），需要重启 Clash Verge" % (status, body[:120])
+
+
+# 会被 YAML 当成语法字符的字符集；出现在节点名里就必须加引号
+_YAML_RISKY_CHARS = set("-?:,[]{}#&*!|>'\"%@`")
+_YAML_RISKY_INSIDE = set(":#{}[],&*!|>'\"%@`")
+
+
+def _yaml_scalar(value):
+    """把节点名写成 YAML 标量：可能被误解析的才加引号
+
+    普通名字（含中文、空格、加号）不加引号，保持配置文件可读。
+    """
+    if not value:
+        return '""'
+    # YAML 会把这些解析成 bool / null / 数字，必须加引号才能保持字符串
+    lowered = value.lower()
+    if lowered in ("true", "false", "yes", "no", "on", "off", "null", "~"):
+        return '"%s"' % value
+    try:
+        float(value)
+        return '"%s"' % value          # 纯数字（含 1.5 / 1e3 / .5）
+    except ValueError:
+        pass
+    risky = (
+        value[0] in _YAML_RISKY_CHARS
+        or value[-1] == " "
+        or value != value.strip()
+        or any(ch in _YAML_RISKY_INSIDE for ch in value)
+        or ": " in value or " #" in value
+    )
+    if not risky:
+        return value
+    return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _unquote_yaml(text):
+    """还原我们自己写出去的引号形式；不认识的形式原样返回"""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        # 顺序：先把 \\ 还原成 \，再把 \" 还原成 "，避免 a\\"b 被误处理
+        return text[1:-1].replace("\\\\", "\\").replace('\\"', '"')
+    return text
+
+
+def _script_source():
+    """优先读部署到 Clash 的 Script.js，没有就回落到仓库里的源文件
+
+    CI 与全新机器上还没有部署副本，此时仍要能解析 REGION_NAME 等常量。
+    """
+    candidates = [platform.script_path(),
+                  os.path.join(project_root(), "clash", "Script.js")]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return _read(path)
+    return ""
+
+
+def _region_names():
+    """Script.js 里的 REGION_NAME：中文名 → 地区代码（反向索引）
+
+    直接从脚本读，不再另维护一份小表，避免出现「菲律宾池」这种表外组名。
+    """
+    text = _script_source()
+    if not text:
+        return {}
+    block = re.search(r"var REGION_NAME = \{(.*?)\n  \};", text, re.S)
+    if not block:
+        return {}
+    pairs = re.findall(r'(\w{2}):\s*"([^"]+)"', block.group(1))
+    return {zh: cc for cc, zh in pairs}
+
+
+def _region_from_name(group_name):
+    """从组名反推地区代码（「香港池」→ HK）"""
+    names = _region_names()
+    # 长名优先，避免「美国」先命中「美国本土外小岛屿」之类
+    for zh in sorted(names, key=len, reverse=True):
+        if zh in group_name:
+            return names[zh]
+    return ""
+
+
+def _pool_region(group_members, items, group_name=""):
+    """判断一个 url-test 组属于哪个地区
+
+    组名优先：组名是建池时按地区起的，比成员投票稳定。清单重测后节点出口会漂移
+    （同名节点换落地是常态），靠成员投票会在漂移时误判成「需要新建池」进而强制重启。
+    组名认不出时（例如自定义命名）才退回成员投票。
+    """
+    from_name = _region_from_name(group_name)
+    if from_name:
+        return from_name
+    votes = {}
+    for name in group_members:
+        cc = items.get(name, ("", 0))[0]
+        if cc:
+            votes[cc] = votes.get(cc, 0) + 1
+    if not votes:
+        return ""
+    best = max(votes.values())
+    return sorted(cc for cc, count in votes.items() if count == best)[0]
+
+
+def patch_running_config(items, capacity=None):
+    """按新清单重排已生效配置里的池成员，供热重载使用
+
+    清单变化只影响「哪些节点进哪个池、池内顺序」，不影响规则与组结构，
+    因此可以只改生成配置里的 proxy-groups 段，不必重新合成整份配置。
+
+    只处理同时具备 `type: url-test` 与 `proxies:` 的组；用 `use:`（provider）的组跳过，
+    且只在所属块的 `  - ` 行范围内扫描，不会吃到下一个组的内容。
+    返回 (是否改动, 新配置文本)。
+    """
+    if capacity is None:
+        capacity = _script_const("POOL_CAP", 10)
+    try:
+        with open(platform.generated_config(), encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        print("  读不到生成配置：%s" % exc)
+        return False, ""
+    except UnicodeDecodeError as exc:
+        print("  生成配置不是 UTF-8，跳过热重载：%s" % exc)
+        return False, ""
+
+    by_region = {}
+    for name, (cc, ms) in items.items():
+        if cc:
+            by_region.setdefault(cc, []).append((name, ms))
+    for cc in by_region:
+        by_region[cc].sort(key=lambda pair: pair[1])
+
+    lines = text.splitlines(keepends=True)
+    newline = "\r\n" if text.count("\r\n") > text.count("\n") // 2 else "\n"
+    out, changed, i = [], False, 0
+    while i < len(lines):
+        line = lines[i]
+        header = re.match(r"- name: (\S.*?)\s*$", line.rstrip("\r\n"))
+        is_pool = (header is not None and i + 1 < len(lines)
+                   and lines[i + 1].rstrip("\r\n") == "  type: url-test")
+        if not is_pool:
+            out.append(line)
+            i += 1
+            continue
+
+        # 先确定这个组的块边界：下一个顶格 `- ` 或文件结束
+        block_end = i + 1
+        while block_end < len(lines) and not lines[block_end].startswith("- "):
+            block_end += 1
+        block = [l.rstrip("\r\n") for l in lines[i:block_end]]
+
+        proxies_at = next((k for k, l in enumerate(block) if l == "  proxies:"), None)
+        if proxies_at is None:
+            # 用 use:（provider）或没有成员列表，原样保留
+            out.extend(lines[i:block_end])
+            i = block_end
+            continue
+
+        members, tail = [], proxies_at + 1
+        while tail < len(block) and block[tail].startswith("  - "):
+            members.append(_unquote_yaml(block[tail][4:]))
+            tail += 1
+        rest = block[tail:]
+        rest_lines = lines[i + tail:block_end]
+
+        cc = _pool_region(members, items, header.group(1))
+        candidate = [name for name, _ in by_region.get(cc, [])][:capacity] if cc else []
+        fresh = candidate or members
+        if fresh != members:
+            changed = True
+
+        out.extend(lines[i:i + proxies_at + 1])
+        for name in fresh:
+            out.append("  - %s%s" % (_yaml_scalar(name), newline))
+        # 成员之后可能还有 url/interval 等字段
+        out.extend(rest_lines)
+        i = block_end
+    return changed, "".join(out)
 
 
 def _subscription_changed():
@@ -255,14 +616,14 @@ def _write_marker(verified, total, full):
         "node_count": total,
         "last_full": full,
     }
-    open(marker, "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False))
+    _write(marker, json.dumps(data, ensure_ascii=False))
 
 
 def exit_check(which=None):
     """核验池内节点的出口是否符合预期"""
     proxies = api.proxies()
     pools = pool_order(api.pool_groups(proxies), api.node_names(proxies))
-    text = open(platform.script_path(), encoding="utf-8").read()
+    text = _read(platform.script_path())
     verified = manifest.parse_manifest(text)
     expect = {}
     for pool in pools:
@@ -292,7 +653,7 @@ def exit_check(which=None):
 # ------------------------------------------------------------------ 维护
 
 def audit():
-    text = open(platform.script_path(), encoding="utf-8").read()
+    text = _read(platform.script_path())
     local_count = count_local_rules(text)
     if not local_count:
         raise SystemExit("无法从脚本里解析本地规则")
@@ -386,8 +747,8 @@ def _doctor_dns():
         return out
 
     try:
-        generated = open(platform.generated_config(), encoding="utf-8").read()
-        merge_raw = open(platform.merge_path(), encoding="utf-8").read()
+        generated = _read(platform.generated_config())
+        merge_raw = _read(platform.merge_path())
     except OSError as exc:
         print("  读不到配置：%s" % exc)
         return
@@ -462,7 +823,7 @@ def project_root():
         return env
     marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".project_root")
     if os.path.exists(marker):
-        path = open(marker, encoding="utf-8-sig").read().strip()
+        path = _read(marker, encoding="utf-8-sig").strip()
         if path and os.path.isdir(path):
             return path
     cur = os.getcwd()
@@ -490,15 +851,15 @@ def sync():
         if not os.path.exists(path):
             raise SystemExit("找不到 %s" % path)
 
-    source = open(src_script, encoding="utf-8").read()
+    source = _read(src_script)
     try:
-        target = open(platform.script_path(), encoding="utf-8").read()
+        target = _read(platform.script_path())
     except OSError:
         target = ""
     out = manifest.splice_from(source, target)
 
     if os.path.exists(local_rules):
-        body = open(local_rules, encoding="utf-8").read().strip()
+        body = _read(local_rules).strip()
         if not body:
             print("  提示：clash/local/rules.local.js 为空，按未配置处理")
         elif "LOCAL_RULES_EXTRA" not in body:
@@ -512,10 +873,10 @@ def sync():
                 out = injected
                 print("  已注入本地规则：%s" % local_rules)
 
-    open(platform.script_path(), "w", encoding="utf-8").write(out)
+    _write(platform.script_path(), out)
     print("  已同步 Script.js（保留清单 %d 条）" % len(manifest.parse_manifest(target)))
 
-    if os.path.exists(local_merge) and open(local_merge, encoding="utf-8").read().strip():
+    if os.path.exists(local_merge) and _read(local_merge).strip():
         shutil.copy2(local_merge, platform.merge_path())
         print("  已同步 Merge.yaml（本地覆盖）")
     else:

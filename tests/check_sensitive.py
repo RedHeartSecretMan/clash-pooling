@@ -55,7 +55,8 @@ ALLOW = re.compile(r"192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|example\.(com|org|
 def scan(path, patterns):
     hits = []
     try:
-        text = open(path, encoding="utf-8", errors="replace").read()
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
     except OSError:
         return hits
     for lineno, line in enumerate(text.splitlines(), 1):

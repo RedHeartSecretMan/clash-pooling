@@ -92,7 +92,8 @@ def profile_file():
     """当前订阅的 yaml 文件（从 profiles.yaml 的 current 推出）"""
     path = os.path.join(config_root(), "profiles.yaml")
     try:
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
     except OSError:
         return ""
     cur = re.search(r"^current:\s*(\S+)", text, re.M)
@@ -108,7 +109,8 @@ def _parse_generated():
     """从生成的配置里读 external-controller / secret / mixed-port"""
     out = {"controller": "", "secret": "", "mixed_port": 7897, "unix": ""}
     try:
-        lines = open(generated_config(), encoding="utf-8").read().splitlines()
+        with open(generated_config(), encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
     except OSError:
         return out
     for line in lines:

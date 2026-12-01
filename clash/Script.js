@@ -368,7 +368,21 @@ function main(config, profileName) {
     sel(SERVICE["通用"], generalNames.concat([SERVICE["其他"], "DIRECT", "REJECT"]))
   ];
 
-  config["proxy-groups"] = services.concat([other]).concat(pools);
+  // GLOBAL 是内核的隐式组，默认会把所有节点与所有组都塞进去，
+  // 于是全局模式下下拉框里混着机场原始节点（含落地页、未验证节点）。
+  // 显式定义 GLOBAL 可以接管它的成员：只放服务组，全局模式即可复用三级结构。
+  // GLOBAL 必须恰好叫 "GLOBAL" 才能覆盖内核的隐式组。订阅里若已有同名节点，
+  // 显式定义会撞车（内核报 duplicate name，比隐式 GLOBAL 更严格），
+  // 此时放弃覆盖，退回内核的隐式 GLOBAL——功能降级但不影响加载。
+  //
+  // 成员顺序有意义：select 组的默认选中项是第一个成员。把「通用」放最前，
+  // 用户切到全局模式时默认就走服务组 → 地区池 → 节点，不必再手动指一次。
+  var globalGroups = used["GLOBAL"] ? [] : [{
+    name: "GLOBAL", type: "select",
+    proxies: [SERVICE["通用"], SERVICE["AI"], SERVICE["其他"]].concat(["DIRECT", "REJECT"])
+  }];
+
+  config["proxy-groups"] = globalGroups.concat(services).concat([other]).concat(pools);
 
   // 订阅组名和旧版组名到新组名的映射
   var RENAME = {

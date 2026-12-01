@@ -25,7 +25,8 @@ def port_busy(port):
 
 def _proxies_block():
     """从生成的配置里切出 proxies: 段（保持原样文本）"""
-    lines = open(platform.generated_config(), encoding="utf-8").read().splitlines()
+    with open(platform.generated_config(), encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
     keep, inside = [], False
     for line in lines:
         if line.startswith("proxies:"):
